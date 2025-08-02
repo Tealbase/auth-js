@@ -5,15 +5,18 @@ import GoTrueClient from '../src/GoTrueClient'
 import {
   authClient as auth,
   authClientWithSession as authWithSession,
+  authClientWithAsymmetricSession as authWithAsymmetricSession,
   authSubscriptionClient,
   clientApiAutoConfirmOffSignupsEnabledClient as phoneClient,
   clientApiAutoConfirmDisabledClient as signUpDisabledClient,
   clientApiAutoConfirmEnabledClient as signUpEnabledClient,
   authAdminApiAutoConfirmEnabledClient,
   GOTRUE_URL_SIGNUP_ENABLED_AUTO_CONFIRM_ON,
+  authClient,
+  GOTRUE_URL_SIGNUP_ENABLED_ASYMMETRIC_AUTO_CONFIRM_ON,
 } from './lib/clients'
 import { mockUserCredentials } from './lib/utils'
-import { Session } from '../src'
+import { JWK, Session } from '../src'
 
 describe('GoTrueClient', () => {
   // @ts-expect-error 'Allow access to private _refreshAccessToken'
@@ -918,6 +921,71 @@ describe('MFA', () => {
   })
 })
 
+describe('getClaims', () => {
+  test('getClaims returns nothing if there is no session present', async () => {
+    const { data, error } = await authClient.getClaims()
+    expect(data).toBeNull()
+    expect(error).toBeNull()
+  })
+
+  test('getClaims calls getUser if symmetric jwt is present', async () => {
+    const { email, password } = mockUserCredentials()
+    jest.spyOn(authWithSession, 'getUser')
+    const {
+      data: { user },
+      error: initialError,
+    } = await authWithSession.signUp({
+      email,
+      password,
+    })
+    expect(initialError).toBeNull()
+    expect(user).not.toBeNull()
+
+    const { data, error } = await authWithSession.getClaims()
+    expect(error).toBeNull()
+    expect(data?.claims.email).toEqual(user?.email)
+    expect(authWithSession.getUser).toHaveBeenCalled()
+  })
+
+  test('getClaims fetches JWKS to verify asymmetric jwt', async () => {
+    const fetchedUrls: any[] = []
+    const fetchedResponse: any[] = []
+
+    // override fetch to inspect fetchJwk called within getClaims
+    authWithAsymmetricSession['fetch'] = async (url: RequestInfo | URL, options = {}) => {
+      fetchedUrls.push(url)
+      const response = await globalThis.fetch(url, options)
+      const clonedResponse = response.clone()
+      fetchedResponse.push(await clonedResponse.json())
+      return response
+    }
+    const { email, password } = mockUserCredentials()
+    const {
+      data: { user },
+      error: initialError,
+    } = await authWithAsymmetricSession.signUp({
+      email,
+      password,
+    })
+    expect(initialError).toBeNull()
+    expect(user).not.toBeNull()
+
+    const { data, error } = await authWithAsymmetricSession.getClaims()
+    expect(error).toBeNull()
+    expect(data?.claims.email).toEqual(user?.email)
+
+    // node 18 doesn't support crypto.subtle API by default unless built with the experimental-global-webcrypto flag
+    if (parseInt(process.version.slice(1).split('.')[0]) === 20) {
+      expect(fetchedUrls).toContain(
+        GOTRUE_URL_SIGNUP_ENABLED_ASYMMETRIC_AUTO_CONFIRM_ON + '/.well-known/jwks.json'
+      )
+    }
+
+    // contains the response for getSession and fetchJwk
+    expect(fetchedResponse).toHaveLength(2)
+  })
+})
+
 describe('GoTrueClient with storageisServer = true', () => {
   const originalWarn = console.warn
   let warnings: any[][] = []
@@ -1078,5 +1146,57 @@ describe('GoTrueClient with storageisServer = true', () => {
     // @ts-ignore 'Allow access to private _saveSession'
     await client._saveSession(newSession)
     expect(store.getItem('test-storage-key')).toEqual(JSON.stringify(newSession))
+  })
+})
+
+describe('fetchJwk', () => {
+  let fetchedUrls: any[] = []
+
+  const cases = [
+    {
+      desc: 'jwk exists but cache is stale',
+      jwks: { keys: [{ kid: '123', kty: 'RSA', key_ops: ['verify'] }] },
+      jwksCachedAt: Number.MIN_SAFE_INTEGER,
+      fetchedUrlsLength: 1,
+    },
+    {
+      desc: 'jwk does not exist and cache is stale',
+      jwks: { keys: [{ kid: '234', kty: 'RSA', key_ops: ['verify'] }] },
+      jwksCachedAt: Number.MIN_SAFE_INTEGER,
+      fetchedUrlsLength: 1,
+    },
+    {
+      desc: 'jwk exists in cache',
+      jwks: { keys: [{ kid: '123', kty: 'RSA', key_ops: ['verify'] }] },
+      jwksCachedAt: Number.MAX_SAFE_INTEGER,
+      fetchedUrlsLength: 0,
+    },
+    {
+      desc: 'jwk does not exist in cache',
+      jwks: { keys: [{ kid: '234', kty: 'RSA', key_ops: ['verify'] }] },
+      jwksCachedAt: Number.MAX_SAFE_INTEGER,
+      fetchedUrlsLength: 1,
+    },
+  ]
+
+  beforeEach(() => {
+    fetchedUrls = []
+  })
+
+  cases.forEach((c) => {
+    test(`${c.desc}`, async () => {
+      // override fetch to return a hard-coded JWKS
+      authWithAsymmetricSession['fetch'] = async (url: RequestInfo | URL, _options = {}) => {
+        fetchedUrls.push(url)
+        return new Response(
+          JSON.stringify({ keys: [{ kid: '123', kty: 'RSA', key_ops: ['verify'] }] })
+        )
+      }
+      authWithAsymmetricSession['jwks'] = c.jwks as { keys: JWK[] }
+      authWithAsymmetricSession['jwks_cached_at'] = c.jwksCachedAt
+      // @ts-ignore 'Allow access to private fetchJwk'
+      await authWithAsymmetricSession.fetchJwk('123')
+      expect(fetchedUrls).toHaveLength(c.fetchedUrlsLength)
+    })
   })
 })

@@ -1,6 +1,6 @@
 {
   "name": "@tealbase/auth-js",
-  "version": "2.68.0",
+  "version": "2.69.0",
   "private": false,
   "description": "Official client library for tealbase Auth",
   "keywords": [
